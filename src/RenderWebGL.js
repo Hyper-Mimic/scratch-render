@@ -157,6 +157,16 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
+     * Turn deferred SVG costume decoding on or off. Controlled by the
+     * HyperMimic "Optimize project loading" setting. Must be set before a
+     * project's costumes are created to get the loading-time benefit.
+     * @param {boolean} enabled Whether lazy rasterization should be used.
+     */
+    static setLazySVGRasterizationEnabled (enabled) {
+        SVGSkin.setLazyRasterizationEnabled(enabled);
+    }
+
+    /**
      * Create a renderer for drawing Scratch sprites to a canvas using WebGL.
      * Coordinates will default to Scratch 2.0 values if unspecified.
      * The stage's "native" size will be calculated from the these coordinates.

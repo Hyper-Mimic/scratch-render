@@ -12,7 +12,129 @@ const ShaderManager = require('./ShaderManager');
  */
 const INDEX_OFFSET = 8;
 
+/*
+ * 造型栅格化延后：打开作品时不再给每张 SVG 赋 img.src（浏览器要为每个造型解析一整份文档），
+ * 只有真的要画它时才开始。一次最多放两张进浏览器，其余按帧排队；没人穿的造型在空闲时慢慢补。
+ */
+let lazyRasterizationEnabled = false;
+
+const RASTER_PER_FRAME = 2;
+const rasterQueue = [];
+let rasterDrawnAhead = 0;
+let rasterPumping = false;
+
+const _requestAnimationFrame = typeof requestAnimationFrame === 'function' ?
+    requestAnimationFrame :
+    (fn => setTimeout(fn, 1000 / 60));
+
+let rasterFrameId = null;
+
+const dropFromRasterQueue = skin => {
+    const index = rasterQueue.indexOf(skin);
+    if (index === -1) return;
+    rasterQueue.splice(index, 1);
+    if (index < rasterDrawnAhead) rasterDrawnAhead--;
+    if (rasterDrawnAhead < 0) rasterDrawnAhead = 0;
+};
+
+const pumpRaster = () => {
+    rasterFrameId = null;
+    rasterDrawnAhead = Math.min(rasterDrawnAhead, rasterQueue.length);
+    for (let i = 0; i < RASTER_PER_FRAME && rasterQueue.length > 0; i++) {
+        const skin = rasterQueue.shift();
+        if (rasterDrawnAhead > 0) rasterDrawnAhead--;
+        skin._startImage();
+    }
+    if (rasterQueue.length > 0) {
+        rasterPumping = true;
+        rasterFrameId = _requestAnimationFrame(pumpRaster);
+    } else {
+        rasterPumping = false;
+    }
+};
+
+const scheduleRaster = () => {
+    if (rasterPumping || rasterFrameId !== null || rasterQueue.length === 0) return;
+    rasterPumping = true;
+    rasterFrameId = _requestAnimationFrame(pumpRaster);
+};
+
+const IDLE_START_MS = 1500;
+const IDLE_GAP_MS = 200;
+const idleQueue = [];
+let idleTimer = null;
+let idleGeneration = 0;
+
+const requestIdle = typeof requestIdleCallback === 'function' ?
+    fn => requestIdleCallback(fn) :
+    (fn => setTimeout(() => fn({timeRemaining: () => 16}), 50));
+
+const runIdle = generation => {
+    idleTimer = null;
+    if (generation !== idleGeneration || idleQueue.length === 0) return;
+    if (rasterQueue.length > 0) {
+        idleTimer = setTimeout(runIdle, IDLE_GAP_MS, generation);
+        return;
+    }
+    requestIdle(() => {
+        if (generation !== idleGeneration || idleQueue.length === 0) return;
+        const skin = idleQueue.shift();
+        if (!skin || skin._imageRequested || !skin._pending) {
+            idleTimer = setTimeout(runIdle, 0, generation);
+            return;
+        }
+        skin._startImage();
+        const wait = () => {
+            if (generation !== idleGeneration) return;
+            if (skin._svgImageLoaded || !skin._imageRequested) {
+                idleTimer = setTimeout(runIdle, IDLE_GAP_MS, generation);
+            } else {
+                setTimeout(wait, 50);
+            }
+        };
+        setTimeout(wait, 50);
+    });
+};
+
+const queueIdlePreload = skin => {
+    idleQueue.push(skin);
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    idleGeneration++;
+    const generation = idleGeneration;
+    idleTimer = setTimeout(runIdle, IDLE_START_MS, generation);
+};
+
+const flushPendingImages = () => {
+    if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+    }
+    idleGeneration++;
+    if (rasterFrameId !== null) {
+        _cancelAnimationFrame(rasterFrameId);
+        rasterFrameId = null;
+    }
+    rasterPumping = false;
+    rasterDrawnAhead = 0;
+    const waiting = rasterQueue.splice(0, rasterQueue.length).concat(idleQueue.splice(0, idleQueue.length));
+    for (let i = 0; i < waiting.length; i++) {
+        waiting[i]._startImage();
+    }
+};
+
 class SVGSkin extends Skin {
+    /**
+     * Turn deferred SVG rasterization on or off. Off restores the original
+     * behaviour: every setSVG hands the image to the browser immediately.
+     * @param {boolean} enabled Whether lazy rasterization is allowed.
+     */
+    static setLazyRasterizationEnabled (enabled) {
+        const next = !!enabled;
+        if (lazyRasterizationEnabled === next) return;
+        lazyRasterizationEnabled = next;
+        if (!next) flushPendingImages();
+    }
+
     /**
      * Create a new SVG skin.
      * @param {!int} id - The ID for this Skin.
@@ -28,6 +150,21 @@ class SVGSkin extends Skin {
 
         /** @type {boolean} */
         this._svgImageLoaded = false;
+
+        /** @type {?object} Data kept until something actually wants to draw this skin. */
+        this._pending = null;
+
+        /** @type {boolean} */
+        this._imageRequested = false;
+
+        /** @type {boolean} */
+        this._imageQueued = false;
+
+        /** @type {boolean} */
+        this._imageDrawnQueued = false;
+
+        /** @type {number} Guards against an old image load finishing after setSVG. */
+        this._svgLoadId = 0;
 
         /** @type {Array<number>} */
         this._size = [0, 0];
@@ -55,6 +192,15 @@ class SVGSkin extends Skin {
      * Dispose of this object. Do not use it after calling this method.
      */
     dispose () {
+        this._svgLoadId++;
+        this._svgImage.onload = null;
+        this._svgImage.onerror = null;
+        this._pending = null;
+        this._imageRequested = false;
+        if (this._imageQueued) dropFromRasterQueue(this);
+        const idleIndex = idleQueue.indexOf(this);
+        if (idleIndex !== -1) idleQueue.splice(idleIndex, 1);
+        this._imageQueued = false;
         this.resetMIPs();
         super.dispose();
     }
@@ -161,6 +307,11 @@ class SVGSkin extends Skin {
      * @return {WebGLTexture} The GL texture representation of this skin when drawing at the given scale.
      */
     getTexture (scale) {
+        if (!this._svgImageLoaded) {
+            if (lazyRasterizationEnabled) this._ensureImage(true);
+            return super.getTexture();
+        }
+
         // The texture only ever gets uniform scale. Take the larger of the two axes.
         const scaleMax = scale ? Math.max(Math.abs(scale[0]), Math.abs(scale[1])) : 100;
         const requestedScale = Math.min(scaleMax / 100, this._maxTextureScale);
@@ -199,25 +350,90 @@ class SVGSkin extends Skin {
     setSVG (svgData, rotationCenter) {
         const svgTag = loadSvgString(svgData);
         const svgText = serializeSvgToString(svgTag, this._renderer.customFonts);
-        this._svgImageLoaded = false;
-
         const {x, y, width, height} = svgTag.viewBox.baseVal;
-        // While we're setting the size before the image is loaded, this doesn't cause the skin to appear with the wrong
-        // size for a few frames while the new image is loading, because we don't emit the `WasAltered` event, telling
-        // drawables using this skin to update, until the image is loaded.
-        // We need to do this because the VM reads the skin's `size` directly after calling `setSVG`.
-        // TODO: return a Promise so that the VM can read the skin's `size` after the image is loaded.
+
+        this._svgLoadId++;
+        this._svgImage.onload = null;
+        this._svgImage.onerror = null;
+        this._svgImageLoaded = false;
+        this._imageRequested = false;
+        if (this._imageQueued) dropFromRasterQueue(this);
+        this._imageQueued = false;
+        this._imageDrawnQueued = false;
+
+        // The VM reads size and rotation center straight after setSVG; both come from the viewBox
+        // without decoding anything.
         this._size[0] = width;
         this._size[1] = height;
+        const centre = typeof rotationCenter === 'undefined' ? this.calculateRotationCenter() : rotationCenter;
+        // Compensate for viewbox offset.
+        // See https://github.com/LLK/scratch-render/pull/90.
+        this._rotationCenter[0] = centre[0] - x;
+        this._rotationCenter[1] = centre[1] - y;
 
-        // If there is another load already in progress, replace the old onload to effectively cancel the old load
-        this._svgImage.onload = () => {
-            if (width === 0 || height === 0) {
+        this._pending = {svgText, x, y, width, height, rotationCenter};
+        if (lazyRasterizationEnabled) {
+            queueIdlePreload(this);
+        } else {
+            this._startImage();
+        }
+    }
+
+    /**
+     * Ask for the picture behind this skin. Nothing waits for it: the skin draws empty until it arrives.
+     * @param {boolean} drawn True when a frame is trying to draw it, which moves it to the front of the queue.
+     * @private
+     */
+    _ensureImage (drawn) {
+        if (this._svgImageLoaded || this._imageRequested || !this._pending) return;
+        if (this._imageQueued) {
+            if (drawn && !this._imageDrawnQueued) {
+                this._imageDrawnQueued = true;
+                const at = rasterQueue.indexOf(this);
+                if (at > rasterDrawnAhead) {
+                    rasterQueue.splice(at, 1);
+                    rasterQueue.splice(rasterDrawnAhead, 0, this);
+                    rasterDrawnAhead++;
+                }
+            }
+            return;
+        }
+        this._imageQueued = true;
+        if (drawn) {
+            this._imageDrawnQueued = true;
+            rasterQueue.splice(rasterDrawnAhead, 0, this);
+            rasterDrawnAhead++;
+        } else {
+            rasterQueue.push(this);
+        }
+        scheduleRaster();
+    }
+
+    /**
+     * Hand the SVG to the browser. At most RASTER_PER_FRAME skins reach this in one frame.
+     * @private
+     */
+    _startImage () {
+        if (this._imageRequested || this._svgImageLoaded || !this._pending) return;
+        this._imageQueued = false;
+        this._imageDrawnQueued = false;
+        const loadId = ++this._svgLoadId;
+        const pending = this._pending;
+        this._imageRequested = true;
+
+        const finish = () => {
+            if (loadId !== this._svgLoadId) return;
+            this._svgImage.onload = null;
+            this._svgImage.onerror = null;
+            this._imageRequested = false;
+            if (pending.width === 0 || pending.height === 0) {
+                this._pending = null;
+                this._svgImageLoaded = true;
                 super.setEmptyImageData();
                 return;
             }
 
-            const maxDimension = Math.ceil(Math.max(width, height));
+            const maxDimension = Math.ceil(Math.max(pending.width, pending.height));
             const rendererMax = this._renderer.maxTextureDimension;
             let testScale = 2;
             for (testScale; maxDimension * testScale <= rendererMax; testScale *= 2) {
@@ -225,19 +441,14 @@ class SVGSkin extends Skin {
             }
 
             this.resetMIPs();
-
-            if (typeof rotationCenter === 'undefined') rotationCenter = this.calculateRotationCenter();
-            // Compensate for viewbox offset.
-            // See https://github.com/LLK/scratch-render/pull/90.
-            this._rotationCenter[0] = rotationCenter[0] - x;
-            this._rotationCenter[1] = rotationCenter[1] - y;
-
+            this._pending = null;
             this._svgImageLoaded = true;
-
             this.emitWasAltered();
         };
 
-        this._svgImage.src = `data:image/svg+xml;utf8,${encodeURIComponent(svgText)}`;
+        this._svgImage.onload = finish;
+        this._svgImage.onerror = finish;
+        this._svgImage.src = `data:image/svg+xml;utf8,${encodeURIComponent(pending.svgText)}`;
     }
 
 }
